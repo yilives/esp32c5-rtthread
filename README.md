@@ -677,6 +677,45 @@ board did not reboot since setup, use `tcpecho_loop.py` with the reply
 `pong-from-pc`, and record the value in RTC-noinit memory at the assert site -
 that survives the panic, which `.bss` does not.
 
+## Which serial port is which
+
+Two ports appear for this board, and they are **not** interchangeable:
+
+| port | hardware | role |
+|---|---|---|
+| **COM24** | `VID_303A&PID_1001` - the C5's own USB Serial/JTAG | flashing works; it is also the **secondary** console (`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`), so log output is mirrored here but the shell reads from UART0 |
+| **COM25** | `VID_1A86&PID_7523` - a CH340 USB-TTL adapter on UART0 | the **primary** console: this is where `msh >` accepts commands |
+
+So: **flash on COM24, type on COM25.** Feed commands to COM24 and it times out on
+write - measured.
+
+The CH340 on this bench drops off the USB bus for seconds to minutes at a time.
+The board keeps running throughout (it still answers ping while the port is gone),
+and `pnputil /scan-devices` brings the port back. `tools/c5seq.py` now retries,
+re-scans and reopens automatically instead of failing, because otherwise a
+bench-cable glitch reads as a board fault.
+
+## The network this board is on
+
+`c5join5` / `c5all` target **"keqing I love you"** (2.4 GHz, ch11, 192.168.0.x) -
+the APs compiled in earlier are on 10.0.0.x and produce `errno=113`
+(EHOSTUNREACH), which is routing, not a driver fault.
+
+`c5joinap <ssid> <password>` joins any AP at runtime, with **spaces written as `~`**:
+
+```
+msh > c5joinap keqing~I~love~you keqing1120
+wifi    : target ssid="keqing I love you" (17 byte(s))
+wifi    : GOT_IP, associated 192.168.0.102
+```
+
+Quotes cannot be used: a quoted argument does not survive the trip from a Windows
+shell to the board (measured: `c5echo A "B C" D` arrives as `c5echo A B`).
+
+Throughput on this 2.4 GHz AP: **7.5 Mbit/s** with the host also on Wi-Fi (airtime
+shared with itself), **12.8 Mbit/s** over the wired path. **Not comparable** to the
+23.5 Mbit/s in the table above, which was a quiet 5 GHz site.
+
 ## Throughput, measured properly
 
 Sustained TCP send, three runs inside one boot each, `tcpsink_loop.py`:

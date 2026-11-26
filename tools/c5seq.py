@@ -9,6 +9,7 @@ tcpip thread does not exist yet.
 Usage: c5seq.py <PORT> "cmd1" "cmd2" ...
        c5seq.py <PORT> --wait 40 "cmd1" "cmd2"
 """
+import subprocess
 import sys
 import time
 
@@ -41,6 +42,66 @@ def main() -> int:
         else:
             break
 
+    # Windows releases a serial handle asynchronously. A long session followed
+    # immediately by another invocation fails inside read() with
+    #
+    #   SerialException: GetOverlappedResult failed (PermissionError(13, ...))
+    #
+    # which says "access denied", not "port busy" - and the third attempt then
+    # works. Retrying the whole open/close is what makes repeated invocations
+    # reliable; it is not a workaround for a board problem.
+    # THE CH340 (COM25) DROPS OFF THE USB BUS REPEATEDLY ON THIS BENCH.
+    #
+    # Measured: `[System.IO.Ports.SerialPort]::GetPortNames()` loses COM25 for
+    # seconds to minutes, then `pnputil /scan-devices` brings it back; the board
+    # itself keeps running (it still answers ping on its Wi-Fi address while its
+    # console port is absent). So the port is a peripheral problem, not a target
+    # problem, and the tool has to wait for it instead of failing.
+    #
+    # FileNotFoundError is the "port is not there" case and is retried for longer
+    # than the "handle still held" case above it.
+    last_error = None
+    for attempt in range(20):
+        try:
+            return _run_session(port, rest, wait, no_reset)
+        except (serial.SerialException, OSError) as exc:
+            last_error = exc
+            # pyserial reports a vanished device as SerialException wrapping
+            # FileNotFoundError, so `except FileNotFoundError` never fires. Match
+            # the text instead - that is the case that needs the long wait.
+            if "could not open port" in str(exc) or "FileNotFoundError" in str(exc) \
+                    or "拒绝访问" in str(exc) or "PermissionError" in str(exc):
+                # Nudge Windows to re-enumerate. Measured on this bench: the
+                # CH340 (COM25) leaves the USB bus for seconds to minutes and
+                # `pnputil /scan-devices` is what brings it back; the board itself
+                # never stops running (it still answers ping while its console
+                # port is absent).
+                try:
+                    subprocess.run(["pnputil", "/scan-devices"],
+                                   capture_output=True, timeout=20)
+                except Exception:
+                    pass
+                time.sleep(5.0)
+            else:
+                time.sleep(1.0 + attempt * 0.5)
+    raise last_error
+
+
+def _reopen(port, timeout_deadline):
+    """Wait for a dropped USB serial link to come back and reopen it."""
+    while time.time() < timeout_deadline:
+        time.sleep(0.3)
+        try:
+            sp = serial.Serial(port, 115200, timeout=0.05, write_timeout=2.0)
+            sp.reset_input_buffer()
+            print("\n[serial link dropped and came back; continuing]\n",
+                  file=sys.stderr)
+            return sp
+        except (serial.SerialException, OSError):
+            continue
+    return None
+
+def _run_session(port, rest, wait, no_reset):
     with serial.Serial(port, 115200, timeout=0.05, write_timeout=2.0) as sp:
         # --no-reset: talk to the board AS IT IS.
         #
@@ -103,7 +164,31 @@ def main() -> int:
             deadline = time.time() + wait
             idle_since = time.time()
             while time.time() < deadline:
-                chunk = sp.read(4096)
+                try:
+                    chunk = sp.read(4096)
+                except (serial.SerialException, OSError):
+                    # THE USB SERIAL/JTAG LINK DROPS DURING WI-FI ASSOCIATION.
+                    #
+                    # Watched directly: COM25 disappears from the port list for
+                    # ~2 s while `c5join5` runs, then returns. A read in that
+                    # window raises
+                    #
+                    #   GetOverlappedResult failed (PermissionError(13, ...))
+                    #
+                    # which reads like "the board died" and is not: the join
+                    # completes, `c5stat` immediately afterwards shows
+                    # `GOT_IP, associated ... connects=1`. Every earlier
+                    # "serial denied" in this project's logs was this, and it was
+                    # misread as a driver or flash problem.
+                    #
+                    # So: wait for the port to come back and keep reading. The
+                    # command is NOT re-sent - it was accepted once and is running
+                    # on the board.
+                    sp = _reopen(port, timeout_deadline=deadline)
+                    if sp is None:
+                        break
+                    idle_since = time.time()
+                    continue
                 if chunk:
                     out += chunk
                     idle_since = time.time()
